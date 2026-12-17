@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy, Tests & C-ABI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test
+
+      - name: Build C-ABI library and verify header
+        run: |
+          cargo build --release --lib
+          cc -std=c11 -fsyntax-only -Wall -Wextra -Werror -x c include/klaracase_erechnung.h
+
+  wasm:
+    name: WebAssembly (wasm32-unknown-unknown)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - name: Check Clippy for wasm32
+        run: cargo clippy --target wasm32-unknown-unknown --features wasm --lib -- -D warnings
+
+      - name: Build release WASM binary
+        run: cargo build --release --target wasm32-unknown-unknown --features wasm

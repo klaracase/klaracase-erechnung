@@ -1,0 +1,40 @@
+[package]
+name = "klaracase-erechnung"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["SPARQ VENTURES UG (haftungsbeschränkt)"]
+description = "Deterministic German E-Rechnung (ZUGFeRD/Factur-X CII and XRechnung/PEPPOL UBL 2.1) parser, EN 16931 core validator, and hybrid PDF XML-vs-PDF consistency engine."
+repository = "https://github.com/klaracase/klaracase-erechnung"
+homepage = "https://demo.klaracase.de/erechnung"
+readme = "README.md"
+keywords = ["zugferd", "xrechnung", "en16931", "e-rechnung", "factur-x"]
+categories = ["parser-implementations", "wasm", "finance"]
+
+[lib]
+name = "klaracase_erechnung"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "klaracase-erechnung"
+path = "src/bin/klaracase-erechnung.rs"
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+roxmltree = "0.21"
+rust_decimal = { version = "=1.36.0", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
