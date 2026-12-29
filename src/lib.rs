@@ -11,6 +11,7 @@
 //! - Hybrid PDF embedded XML extraction + 8-field XML-vs-PDF consistency check (BMF 15.10.2024, Rn. 31-32)
 
 pub mod cii;
+pub(crate) mod cmap;
 pub mod crosscheck;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ffi;

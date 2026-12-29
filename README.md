@@ -185,7 +185,7 @@ cargo install wasm-bindgen-cli
 ./scripts/build-wasm.sh
 ```
 
-This emits `pkg/klaracase_erechnung.js`, `pkg/klaracase_erechnung.d.ts`, and `pkg/klaracase_erechnung_bg.wasm` (~865 KB uncompressed, ~313 KiB gzipped):
+This emits `pkg/klaracase_erechnung.js`, `pkg/klaracase_erechnung.d.ts`, and `pkg/klaracase_erechnung_bg.wasm` (~958 KiB / 981 KB uncompressed, ~350 KiB gzipped):
 
 ```js
 import init, {

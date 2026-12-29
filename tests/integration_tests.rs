@@ -10,6 +10,7 @@ use klaracase_erechnung::ffi::{
     klaracase_erechnung_validate_hybrid_pdf_json, klaracase_erechnung_validate_json,
 };
 use klaracase_erechnung::money::parse_amount_cents;
+use klaracase_erechnung::pdf::extract_visual_text_fallback;
 use klaracase_erechnung::{
     check_iban_mod97, validate_hybrid_pdf, validate_xml, Ampel, DecimalNumber, ValidationError,
     MAX_XML_BYTES,
@@ -897,4 +898,540 @@ fn test_sample_xrechnung_ubl_xml() {
     assert_eq!(rep.invoice.total_net_cents, 405_042);
     assert_eq!(rep.invoice.total_vat_cents, 76_958);
     assert_eq!(rep.invoice.total_gross_cents, 482_000);
+}
+
+fn flate_compress(data: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).expect("flate write");
+    enc.finish().expect("flate finish")
+}
+
+/// Deterministic subsetted Identity-H glyph encoder using:
+/// - `beginbfrange` sequential form for `0..=9` (CIDs 0x0010..=0x0019) and `A..=Z` (CIDs 0x0020..=0x0039)
+/// - `beginbfrange` array form for `a..=z` (CIDs 0x0040..=0x0059) and space/punctuation (0x0060..=0x0067)
+/// - `beginbfchar` for German umlauts/Eszett/Euro (`äöüÄÖÜß€`), ligature `fi`, and surrogate pair `😀`
+fn identity_h_gid(ch: char) -> u16 {
+    match ch {
+        '0'..='9' => 0x0010 + (ch as u16 - '0' as u16),
+        'A'..='Z' => 0x0020 + (ch as u16 - 'A' as u16),
+        'a'..='z' => 0x0040 + (ch as u16 - 'a' as u16),
+        ' ' => 0x0060,
+        '.' => 0x0061,
+        ',' => 0x0062,
+        '-' => 0x0063,
+        ':' => 0x0064,
+        '/' => 0x0065,
+        '%' => 0x0066,
+        '!' => 0x0067,
+        'ä' => 0x0080,
+        'ö' => 0x0081,
+        'ü' => 0x0082,
+        'Ä' => 0x0083,
+        'Ö' => 0x0084,
+        'Ü' => 0x0085,
+        'ß' => 0x0086,
+        '€' => 0x0087,
+        '😀' => 0x0089,
+        _ => panic!("unsupported test char: {ch:?}"),
+    }
+}
+
+fn build_identity_h_tounicode_cmap() -> Vec<u8> {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n\
+         /CMapType 2 def\n\
+         1 begincodespacerange\n\
+         <0000> <FFFF>\n\
+         endcodespacerange\n\
+         4 beginbfrange\n\
+         <0010> <0019> <0030>\n\
+         <0020> <0039> <0041>\n\
+         <0040> <0059> [",
+    );
+    // Array-destination bfrange with zero spaces between hex entries (Chrome/WeasyPrint style)
+    for ch in 'a'..='z' {
+        s.push_str(&format!("<{:04X}>", ch as u32));
+    }
+    s.push_str(
+        "]\n\
+         <0060> <0067> [<0020><002E><002C><002D><003A><002F><0025><0021>]\n\
+         endbfrange\n\
+         10 beginbfchar\n\
+         <0080> <00E4>\n\
+         <0081> <00F6>\n\
+         <0082> <00FC>\n\
+         <0083> <00C4>\n\
+         <0084> <00D6>\n\
+         <0085> <00DC>\n\
+         <0086> <00DF>\n\
+         <0087> <20AC>\n\
+         <0088> <00660069>\n\
+         <0089> <D83DDE00>\n\
+         endbfchar\n\
+         endcmap\n\
+         CMapName currentdict /CMap defineresource pop\n\
+         end\n\
+         end\n",
+    );
+    s.into_bytes()
+}
+
+fn encode_identity_h_hex(text: &str) -> String {
+    let mut out = String::from("<");
+    for ch in text.chars() {
+        out.push_str(&format!("{:04X}", identity_h_gid(ch)));
+    }
+    out.push('>');
+    out
+}
+
+fn encode_identity_h_literal(text: &str) -> Vec<u8> {
+    let mut out = vec![b'('];
+    for ch in text.chars() {
+        let [hi, lo] = identity_h_gid(ch).to_be_bytes();
+        out.extend_from_slice(format!("\\{:03o}\\{:03o}", hi, lo).as_bytes());
+    }
+    out.push(b')');
+    out
+}
+
+fn assemble_pdf(objs: &[Vec<u8>]) -> Vec<u8> {
+    let mut buf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offs = Vec::with_capacity(objs.len());
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(buf.len());
+        buf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        buf.extend_from_slice(o);
+        buf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = buf.len();
+    buf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offs {
+        buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    buf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    buf
+}
+
+fn build_identity_h_hybrid_pdf(
+    content_stream: &[u8],
+    xml_bytes: &[u8],
+    compress_streams: bool,
+) -> Vec<u8> {
+    let cmap_raw = build_identity_h_tounicode_cmap();
+    let (cmap_data, cmap_filter) = if compress_streams {
+        (flate_compress(&cmap_raw), "/Filter/FlateDecode")
+    } else {
+        (cmap_raw, "")
+    };
+    let (content_data, content_filter) = if compress_streams {
+        (flate_compress(content_stream), "/Filter/FlateDecode")
+    } else {
+        (content_stream.to_vec(), "")
+    };
+    let (xml_data, xml_filter) = if compress_streams {
+        (flate_compress(xml_bytes), "/Filter/FlateDecode")
+    } else {
+        (xml_bytes.to_vec(), "")
+    };
+
+    let mut objs: Vec<Vec<u8>> = vec![
+        // 1: Catalog
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(factur-x.xml) 8 0 R] >> >> >>"
+            .to_vec(),
+        // 2: Pages
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        // 3: Page (minified zero-space dictionary style like Chrome/WeasyPrint)
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 4 0 R>>>>/Contents 7 0 R>>"
+            .to_vec(),
+        // 4: Type0 Identity-H Font referencing DescendantFont 5 and ToUnicode 6
+        b"<</Type/Font/Subtype/Type0/BaseFont/ABCDEF+LiberationSans/Encoding/Identity-H/DescendantFonts[5 0 R]/ToUnicode 6 0 R>>"
+            .to_vec(),
+        // 5: Descendant CIDFontType2
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+LiberationSans /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> >>"
+            .to_vec(),
+    ];
+    // 6: ToUnicode CMap stream
+    let mut obj6 = format!("<<{cmap_filter}/Length {}>>\nstream\n", cmap_data.len()).into_bytes();
+    obj6.extend_from_slice(&cmap_data);
+    obj6.extend_from_slice(b"\nendstream");
+    objs.push(obj6);
+    // 7: Page Content stream
+    let mut obj7 =
+        format!("<<{content_filter}/Length {}>>\nstream\n", content_data.len()).into_bytes();
+    obj7.extend_from_slice(&content_data);
+    obj7.extend_from_slice(b"\nendstream");
+    objs.push(obj7);
+    // 8: Filespec
+    objs.push(
+        b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /EF << /F 9 0 R >> >>".to_vec(),
+    );
+    // 9: EmbeddedFile XML stream
+    let mut obj9 = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml {xml_filter} /Length {} >>\nstream\n",
+        xml_data.len()
+    )
+    .into_bytes();
+    obj9.extend_from_slice(&xml_data);
+    obj9.extend_from_slice(b"\nendstream");
+    objs.push(obj9);
+
+    assemble_pdf(&objs)
+}
+
+#[test]
+fn test_identity_h_tounicode_bfchar_bfrange_flate_umlauts_euro_and_operators() {
+    let mut stream = Vec::new();
+    // Chrome/WeasyPrint Y-flip CTM + PDF/A-3 tagged BDC dictionary inside BT..ET
+    stream.extend_from_slice(b"q 0.75 0 0 -0.75 0 842 cm\nBT\n/F1 13.333 Tf\n18 TL\n");
+    stream.extend_from_slice(b"1 0 0 -1 66.667 80 Tm\n");
+    stream.extend_from_slice(b"/Span << /MCID 0 /Lang (de-DE) /ActualText (trap) >> BDC\n");
+    // Hex TJ with kerning (-25 inside word stays joined, -260 inserts word space) + umlauts + ligature <0088>="fi"
+    stream.extend_from_slice(
+        format!(
+            "[{} -25 {} -260 {} <0088> {}] TJ\nEMC\n",
+            encode_identity_h_hex("Rechnung"),
+            encode_identity_h_hex(":XR-2026-0042"),
+            encode_identity_h_hex("Prüfung äöüÄÖÜß"),
+            encode_identity_h_hex("nanz 😀"),
+        )
+        .as_bytes(),
+    );
+    // Literal string with octal-escaped 2-byte Identity-H CIDs using `'` and `"` operators
+    stream.extend_from_slice(&encode_identity_h_literal("Gesamtbetrag: 1.297,00 €"));
+    stream.extend_from_slice(b" '\n0 0 ");
+    stream.extend_from_slice(&encode_identity_h_literal("IBAN DE89 3704 0044 0532 0130 00"));
+    stream.extend_from_slice(b" \"\nET\nQ\n");
+
+    let pdf = build_identity_h_hybrid_pdf(&stream, ZUGFERD_CII_MULTI_VAT, true);
+    let extracted = extract_visual_text_fallback(&pdf).expect("Identity-H text extracted");
+
+    assert!(extracted.contains("Rechnung:XR-2026-0042"), "got: {extracted}");
+    assert!(extracted.contains("Prüfung äöüÄÖÜß"), "got: {extracted}");
+    assert!(extracted.contains("finanz 😀"), "got: {extracted}");
+    assert!(extracted.contains("Gesamtbetrag: 1.297,00 €"), "got: {extracted}");
+    assert!(
+        extracted.contains("IBAN DE89 3704 0044 0532 0130 00"),
+        "got: {extracted}"
+    );
+    assert!(!extracted.contains("trap"), "BDC dict string leaked: {extracted}");
+}
+
+#[test]
+fn test_hybrid_zugferd_identity_h_clean_matching_green() {
+    let mut stream = Vec::new();
+    stream.extend_from_slice(b"BT /F1 10 Tf 50 760 Td 16 TL\n");
+    stream.extend_from_slice(
+        format!("{} Tj T*\n", encode_identity_h_hex("Nordlicht Software GmbH - Rechnung XR-2026-0042")).as_bytes(),
+    );
+    stream.extend_from_slice(
+        format!("{} Tj T*\n", encode_identity_h_hex("Datum: 15.11.2026 USt-IdNr.: DE299887766")).as_bytes(),
+    );
+    stream.extend_from_slice(
+        format!("{} Tj T*\n", encode_identity_h_hex("Netto 1.100,00 € USt 197,00 €")).as_bytes(),
+    );
+    stream.extend_from_slice(
+        format!("[{} -240 {}] TJ T*\n", encode_identity_h_hex("Gesamtbetrag"), encode_identity_h_hex("1.297,00 €")).as_bytes(),
+    );
+    stream.extend_from_slice(
+        format!(
+            "[{} -220 {} -220 {} -220 {} -220 {} -220 {} -220 {}] TJ\nET\n",
+            encode_identity_h_hex("IBAN"),
+            encode_identity_h_hex("DE89"),
+            encode_identity_h_hex("3704"),
+            encode_identity_h_hex("0044"),
+            encode_identity_h_hex("0532"),
+            encode_identity_h_hex("0130"),
+            encode_identity_h_hex("00"),
+        )
+        .as_bytes(),
+    );
+
+    let pdf = build_identity_h_hybrid_pdf(&stream, ZUGFERD_CII_MULTI_VAT, true);
+    let rep = validate_hybrid_pdf(&pdf, None).expect("clean Identity-H hybrid PDF");
+    assert!(rep.ok);
+    assert_eq!(rep.ampel, Ampel::Green);
+    assert!(rep.visual_crosscheck_performed);
+    assert!(rep.tamper_flags.is_empty());
+    assert!(rep.visual_warnings.is_empty());
+    assert_eq!(rep.attachment_name.as_deref(), Some("factur-x.xml"));
+}
+
+#[test]
+fn test_hybrid_zugferd_identity_h_polyglot_iban_swap_and_gross_mismatch_caught() {
+    // 1. Polyglot IBAN-swap attack: XML has DE89370400440532013000, visual Identity-H PDF displays attacker IBAN
+    let mut iban_swap_stream = Vec::new();
+    iban_swap_stream.extend_from_slice(b"BT /F1 10 Tf 50 760 Td 16 TL\n");
+    iban_swap_stream.extend_from_slice(
+        format!("{} Tj T*\n", encode_identity_h_hex("Nordlicht Software GmbH - Rechnung XR-2026-0042")).as_bytes(),
+    );
+    iban_swap_stream.extend_from_slice(
+        format!("{} Tj T*\n", encode_identity_h_hex("Gesamtbetrag: 1.297,00 €")).as_bytes(),
+    );
+    iban_swap_stream.extend_from_slice(
+        format!(
+            "[{} -240 {}] TJ\nET\n",
+            encode_identity_h_hex("Bitte überweisen auf IBAN"),
+            encode_identity_h_hex("DE44 5001 0517 5407 3249 31"),
+        )
+        .as_bytes(),
+    );
+
+    let iban_swap_pdf = build_identity_h_hybrid_pdf(&iban_swap_stream, ZUGFERD_CII_MULTI_VAT, true);
+    let rep_swap = validate_hybrid_pdf(&iban_swap_pdf, None).expect("IBAN-swap Identity-H PDF");
+    assert!(rep_swap.visual_crosscheck_performed);
+    assert_eq!(rep_swap.ampel, Ampel::Amber);
+    assert!(
+        rep_swap
+            .tamper_flags
+            .contains(&"VISUAL_IBAN_MISMATCH".to_string()),
+        "tamper_flags: {:?}",
+        rep_swap.tamper_flags
+    );
+    assert!(!rep_swap.visual_warnings.is_empty());
+
+    // 2. Gross-amount tamper encoded via literal-string Identity-H CIDs
+    let mut gross_tamper_stream = Vec::new();
+    gross_tamper_stream.extend_from_slice(b"BT /F1 10 Tf 50 760 Td 16 TL\n");
+    gross_tamper_stream.extend_from_slice(&encode_identity_h_literal("Gesamtbetrag: 999,00 €"));
+    gross_tamper_stream.extend_from_slice(b" Tj T*\n");
+    gross_tamper_stream
+        .extend_from_slice(&encode_identity_h_literal("IBAN DE89 3704 0044 0532 0130 00"));
+    gross_tamper_stream.extend_from_slice(b" Tj\nET\n");
+
+    let gross_pdf = build_identity_h_hybrid_pdf(&gross_tamper_stream, ZUGFERD_CII_MULTI_VAT, true);
+    let rep_gross = validate_hybrid_pdf(&gross_pdf, None).expect("gross-tamper Identity-H PDF");
+    assert!(rep_gross.visual_crosscheck_performed);
+    assert_eq!(rep_gross.ampel, Ampel::Amber);
+    assert!(
+        rep_gross
+            .tamper_flags
+            .contains(&"VISUAL_GROSS_MISMATCH".to_string()),
+        "tamper_flags: {:?}",
+        rep_gross.tamper_flags
+    );
+
+    // 3. Combined EN 16931 error + Identity-H IBAN mismatch -> Ampel::Red
+    let bad_xml = String::from_utf8(ZUGFERD_CII_MULTI_VAT.to_vec())
+        .unwrap()
+        .replace("1297.00", "1500.00");
+    let red_pdf = build_identity_h_hybrid_pdf(&iban_swap_stream, bad_xml.as_bytes(), true);
+    let rep_red = validate_hybrid_pdf(&red_pdf, None).expect("red Identity-H PDF");
+    assert!(rep_red.visual_crosscheck_performed);
+    assert!(!rep_red.ok);
+    assert_eq!(rep_red.ampel, Ampel::Red);
+    assert!(rep_red
+        .tamper_flags
+        .contains(&"VISUAL_IBAN_MISMATCH".to_string()));
+}
+
+#[test]
+fn test_identity_h_form_xobject_do_and_pdf15_objstm_resources() {
+    // Store Page (3), Form Resource Font (4), and Filespec (8) inside a PDF 1.5+ FlateDecode /ObjStm!
+    // Page content stream ONLY invokes Form XObject `/Fm0 Do` (no BT/Tj in page stream itself).
+    // Form XObject has its own `/Resources /Font` overriding `/F1` with Identity-H and also tests cycle guard (`/Fm0 Do`).
+    let cmap_flate = flate_compress(&build_identity_h_tounicode_cmap());
+    let xml_flate = flate_compress(ZUGFERD_CII_MULTI_VAT);
+
+    let mut form_stream_raw = Vec::new();
+    form_stream_raw.extend_from_slice(b"BT /F1 10 Tf 50 700 Td 16 TL\n");
+    form_stream_raw.extend_from_slice(
+        format!("{} Tj T*\n", encode_identity_h_hex("Gesamtbetrag 1.297,00 €")).as_bytes(),
+    );
+    form_stream_raw.extend_from_slice(
+        format!("{} Tj\nET\n", encode_identity_h_hex("IBAN DE44 5001 0517 5407 3249 31")).as_bytes(),
+    );
+    // Self-recursive `/Fm0 Do` inside Form XObject must be stopped by cycle guard without hanging!
+    form_stream_raw.extend_from_slice(b"/Fm0 Do\n");
+    let form_flate = flate_compress(&form_stream_raw);
+
+    let page_stream_flate = flate_compress(b"q 1 0 0 1 0 0 cm /Fm0 Do Q\n");
+
+    // Pack objects 3 (Page), 4 (Identity-H Font), and 8 (Filespec) into ObjStm (object 10)
+    let obj3_body = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Fm0 6 0 R >> >> /Contents 7 0 R >>";
+    let obj4_body = b"<< /Type /Font /Subtype /Type0 /BaseFont /TestSub+Inter /Encoding /Identity-H /ToUnicode 5 0 R >>";
+    let obj8_body = b"<< /Type /Filespec /F (factur-x.xml) /UF (factur-x.xml) /EF << /F 9 0 R >> >>";
+
+    let off3 = 0usize;
+    let off4 = obj3_body.len() + 1;
+    let off8 = off4 + obj4_body.len() + 1;
+    let objstm_header = format!("3 {off3} 4 {off4} 8 {off8} ");
+    let first = objstm_header.len();
+    let mut objstm_plain = objstm_header.into_bytes();
+    objstm_plain.extend_from_slice(obj3_body);
+    objstm_plain.push(b'\n');
+    objstm_plain.extend_from_slice(obj4_body);
+    objstm_plain.push(b'\n');
+    objstm_plain.extend_from_slice(obj8_body);
+    let objstm_flate = flate_compress(&objstm_plain);
+
+    let mut pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let push_obj = |buf: &mut Vec<u8>, id: u32, body: &[u8]| {
+        buf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(b"\nendobj\n");
+    };
+
+    push_obj(
+        &mut pdf,
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(factur-x.xml) 8 0 R] >> >> >>",
+    );
+    push_obj(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+
+    let mut obj5 = format!("<< /Filter /FlateDecode /Length {} >>\nstream\n", cmap_flate.len()).into_bytes();
+    obj5.extend_from_slice(&cmap_flate);
+    obj5.extend_from_slice(b"\nendstream");
+    push_obj(&mut pdf, 5, &obj5);
+
+    let mut obj6 = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Matrix [1 0 0 1 0 0] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm0 6 0 R >> >> /Filter /FlateDecode /Length {} >>\nstream\n",
+        form_flate.len()
+    )
+    .into_bytes();
+    obj6.extend_from_slice(&form_flate);
+    obj6.extend_from_slice(b"\nendstream");
+    push_obj(&mut pdf, 6, &obj6);
+
+    let mut obj7 = format!(
+        "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+        page_stream_flate.len()
+    )
+    .into_bytes();
+    obj7.extend_from_slice(&page_stream_flate);
+    obj7.extend_from_slice(b"\nendstream");
+    push_obj(&mut pdf, 7, &obj7);
+
+    let mut obj9 = format!(
+        "<< /Type /EmbeddedFile /Subtype /text#2Fxml /Filter /FlateDecode /Length {} >>\nstream\n",
+        xml_flate.len()
+    )
+    .into_bytes();
+    obj9.extend_from_slice(&xml_flate);
+    obj9.extend_from_slice(b"\nendstream");
+    push_obj(&mut pdf, 9, &obj9);
+
+    let mut obj10 = format!(
+        "<< /Type /ObjStm /N 3 /First {first} /Filter /FlateDecode /Length {} >>\nstream\n",
+        objstm_flate.len()
+    )
+    .into_bytes();
+    obj10.extend_from_slice(&objstm_flate);
+    obj10.extend_from_slice(b"\nendstream");
+    push_obj(&mut pdf, 10, &obj10);
+    pdf.extend_from_slice(b"%%EOF\n");
+
+    let rep = validate_hybrid_pdf(&pdf, None).expect("ObjStm + Form XObject Identity-H PDF");
+    assert!(rep.visual_crosscheck_performed);
+    assert_eq!(rep.ampel, Ampel::Amber);
+    assert!(rep
+        .tamper_flags
+        .contains(&"VISUAL_IBAN_MISMATCH".to_string()));
+}
+
+#[test]
+fn test_identity_h_per_page_font_scoping_and_unmapped_identity_no_false_green() {
+    // 1. Two pages sharing font name `/F1` with DIFFERENT subsetted ToUnicode CMaps!
+    let cmap1 = b"1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0044> <0002> <0045> endbfchar";
+    let cmap2 = b"1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <0001> <0038> <0002> <0039> endbfchar";
+
+    let page_stream = b"BT /F1 10 Tf 50 700 Td <00010002> Tj ET";
+    let make_stream = |body: &[u8]| -> Vec<u8> {
+        let mut o = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
+        o.extend_from_slice(body);
+        o.extend_from_slice(b"\nendstream");
+        o
+    };
+
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 9 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 10 0 R >>".to_vec(),
+        make_stream(page_stream),
+        make_stream(page_stream),
+        make_stream(cmap1),
+        make_stream(cmap2),
+    ];
+
+    let pdf_2p = assemble_pdf(&objs);
+    let text_2p = extract_visual_text_fallback(&pdf_2p).expect("2-page text");
+    assert_eq!(text_2p, "DE\n89");
+
+    // 2. Identity-H Type0 PDF WITHOUT `/ToUnicode` MUST return visual_crosscheck_performed = false (no raw CID garbage!)
+    let unmapped_stream = b"BT /F1 10 Tf 50 700 Td <0025004200460047> Tj ET";
+    let unmapped_objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(factur-x.xml) 6 0 R] >> >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /NoCMap /Encoding /Identity-H >>".to_vec(),
+        make_stream(unmapped_stream),
+        b"<< /Type /Filespec /F (factur-x.xml) /EF << /F 7 0 R >> >>".to_vec(),
+        {
+            let mut o = format!("<< /Type /EmbeddedFile /Length {} >>\nstream\n", ZUGFERD_CII_MULTI_VAT.len()).into_bytes();
+            o.extend_from_slice(ZUGFERD_CII_MULTI_VAT);
+            o.extend_from_slice(b"\nendstream");
+            o
+        },
+    ];
+    let unmapped_pdf = assemble_pdf(&unmapped_objs);
+    assert_eq!(extract_visual_text_fallback(&unmapped_pdf), None);
+    let rep_unmapped = validate_hybrid_pdf(&unmapped_pdf, None).expect("unmapped Identity-H PDF");
+    assert!(!rep_unmapped.visual_crosscheck_performed);
+}
+
+#[test]
+fn test_regressions_winansi_macroman_pdfdoc_differences_and_malformed_cmaps() {
+    // 1. WinAnsi, MacRoman, PDFDocEncoding, and /Differences all decode German umlauts & Euro accurately
+    let content = concat!(
+        "BT /F1 10 Tf 50 760 Td (WinAnsi: \\344\\366\\374\\304\\326\\334\\337 \\200) Tj ",
+        "0 -20 Td /F2 10 Tf (MacRoman: \\212\\232\\237\\200\\205\\206\\247 \\333) Tj ",
+        "0 -20 Td /F3 10 Tf (PDFDoc: 1.297,00 \\240) Tj ",
+        "0 -20 Td /F4 10 Tf (Diff: \\201\\202 10\\200) Tj ET"
+    );
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /F4 7 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /PDFDocEncoding >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [128 /Euro /adieresis /germandbls] >> >>".to_vec(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()).into_bytes(),
+    ];
+    let enc_pdf = assemble_pdf(&objs);
+    let text = extract_visual_text_fallback(&enc_pdf).expect("encodings extracted");
+    assert!(text.contains("WinAnsi: äöüÄÖÜß €"), "got: {text}");
+    assert!(text.contains("MacRoman: äöüÄÖÜß €"), "got: {text}");
+    assert!(text.contains("PDFDoc: 1.297,00 €"), "got: {text}");
+    assert!(text.contains("Diff: äß 10€"), "got: {text}");
+
+    // 2. Corrupted Flate / truncated / invalid CMap stream never panics
+    let trunc_cmap = b"beginbfchar <0001> <0041> <0002> <ZZ";
+    let broken_page = b"BT /F1 10 Tf 50 700 Td <0001> Tj /F2 10 Tf 0 -20 Td <00010002> Tj ET";
+    let broken_cmap_objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 8 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 6 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 7 0 R >>".to_vec(),
+        b"<< /Filter /FlateDecode /Length 8 >>\nstream\nnot-zlib\nendstream".to_vec(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", trunc_cmap.len(), std::str::from_utf8(trunc_cmap).unwrap()).into_bytes(),
+        format!("<< /Length {} >>\nstream\n{}\nendstream", broken_page.len(), std::str::from_utf8(broken_page).unwrap()).into_bytes(),
+    ];
+    let broken_pdf = assemble_pdf(&broken_cmap_objs);
+    // F1 (bad zlib) safely skipped; F2 (truncated CMap) recovers valid entry <0001> -> "A" without panicking!
+    assert_eq!(extract_visual_text_fallback(&broken_pdf).as_deref(), Some("A"));
 }
